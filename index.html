@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PDF Reorder Tool</title>
+    <!-- PDF.js for rendering -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <!-- SortableJS for drag and drop -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/Sortable/1.15.0/Sortable.min.js"></script>
+    <!-- pdf-lib for saving the new PDF -->
+    <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+    
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #f4f4f9;
+            color: #333;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        h1 {
+            margin-bottom: 10px;
+        }
+        .controls {
+            margin-bottom: 20px;
+            display: flex;
+            gap: 10px;
+        }
+        button {
+            padding: 10px 20px;
+            font-size: 16px;
+            cursor: pointer;
+            background-color: #007bff;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            transition: background 0.2s;
+        }
+        button:hover {
+            background-color: #0056b3;
+        }
+        button:disabled {
+            background-color: #ccc;
+            cursor: not-allowed;
+        }
+        #drop-zone {
+            width: 100%;
+            max-width: 800px;
+            height: 100px;
+            border: 2px dashed #aaa;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 20px;
+            background-color: #fff;
+            color: #666;
+            font-size: 18px;
+        }
+        #drop-zone.dragover {
+            background-color: #e9ecef;
+            border-color: #007bff;
+        }
+        #grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+            gap: 15px;
+            width: 100%;
+            max-width: 1200px;
+        }
+        .page-card {
+            background: white;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 5px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            cursor: grab;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            position: relative;
+        }
+        .page-card:active {
+            cursor: grabbing;
+        }
+        .page-card canvas {
+            max-width: 100%;
+            height: auto;
+            border: 1px solid #eee;
+            border-radius: 4px;
+            pointer-events: none; /* Prevents canvas from interfering with drag */
+        }
+        .page-number {
+            margin-top: 8px;
+            font-size: 14px;
+            font-weight: bold;
+            color: #555;
+        }
+        .sortable-ghost {
+            opacity: 0.4;
+            background-color: #cce5ff;
+        }
+        #loading {
+            display: none;
+            font-size: 18px;
+            font-weight: bold;
+            color: #007bff;
+            margin-bottom: 20px;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>PDF Reorder Tool</h1>
+    <p>Drag and drop your PDF below, then drag the pages to reorder them.</p>
+    
+    <div id="drop-zone">Drag & Drop PDF here or <input type="file" id="file-input" accept=".pdf" style="margin-left: 10px;"></div>
+    
+    <div id="loading">Processing PDF... Please wait.</div>
+    
+    <div class="controls">
+        <button id="save-btn" disabled>Save Reordered PDF</button>
+    </div>
+
+    <div id="grid"></div>
+
+    <script>
+        // Initialize PDF.js worker
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+        let pdfDoc = null;
+        let pageOrder = []; // Stores the original page indices in their new order
+        let pdfBytes = null;
+        let originalFileName = "reordered.pdf";
+
+        const dropZone = document.getElementById('drop-zone');
+        const fileInput = document.getElementById('file-input');
+        const grid = document.getElementById('grid');
+        const saveBtn = document.getElementById('save-btn');
+        const loading = document.getElementById('loading');
+
+        // Initialize SortableJS
+        const sortable = new Sortable(grid, {
+            animation: 150,
+            ghostClass: 'sortable-ghost',
+            onEnd: function (evt) {
+                // Update the pageOrder array based on the new DOM order
+                const newOrder = [];
+                const cards = grid.querySelectorAll('.page-card');
+                cards.forEach(card => {
+                    newOrder.push(parseInt(card.dataset.originalPage));
+                });
+                pageOrder = newOrder;
+            }
+        });
+
+        // Handle Drag & Drop
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.classList.add('dragover');
+        });
+
+        dropZone.addEventListener('dragleave', () => {
+            dropZone.classList.remove('dragover');
+        });
+
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('dragover');
+            const file = e.dataTransfer.files[0];
+            if (file && file.type === 'application/pdf') {
+                handleFile(file);
+            } else {
+                alert('Please drop a valid PDF file.');
+            }
+        });
+
+        // Handle File Input click
+        fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (file && file.type === 'application/pdf') {
+                handleFile(file);
+            }
+        });
+
+        async function handleFile(file) {
+            loading.style.display = 'block';
+            grid.innerHTML = '';
+            saveBtn.disabled = true;
+            originalFileName = file.name.replace('.pdf', '') + '_reordered.pdf';
+
+            try {
+                // Read the file as ArrayBuffer
+                const arrayBuffer = await file.arrayBuffer();
+                pdfBytes = arrayBuffer;
+
+                // Load the PDF with PDF.js for rendering
+                const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer.slice(0) });
+                pdfDoc = await loadingTask.promise;
+                
+                const totalPages = pdfDoc.numPages;
+                pageOrder = Array.from({ length: totalPages }, (_, i) => i);
+
+                // Render each page as a canvas
+                for (let i = 1; i <= totalPages; i++) {
+                    const page = await pdfDoc.getPage(i);
+                    const viewport = page.getViewport({ scale: 0.4 }); // Small scale for thumbnails
+                    
+                    const card = document.createElement('div');
+                    card.className = 'page-card';
+                    card.dataset.originalPage = i - 1; // Store 0-indexed page number
+                    
+                    const canvas = document.createElement('canvas');
+                    const context = canvas.getContext('2d');
+                    canvas.width = viewport.width;
+                    canvas.height = viewport.height;
+
+                    await page.render({ canvasContext: context, viewport: viewport }).promise;
+
+                    const pageLabel = document.createElement('div');
+                    pageLabel.className = 'page-number';
+                    pageLabel.textContent = `Page ${i}`;
+
+                    card.appendChild(canvas);
+                    card.appendChild(pageLabel);
+                    grid.appendChild(card);
+                }
+
+                saveBtn.disabled = false;
+            } catch (error) {
+                console.error(error);
+                alert('Error processing PDF. Please make sure it is a valid file.');
+            } finally {
+                loading.style.display = 'none';
+            }
+        }
+
+        // Save the reordered PDF
+        saveBtn.addEventListener('click', async () => {
+            if (!pdfBytes) return;
+            
+            loading.style.display = 'block';
+            saveBtn.disabled = true;
+
+            try {
+                // Load the original PDF with pdf-lib
+                const pdfLibDoc = await PDFLib.PDFDocument.load(pdfBytes);
+                const newPdfDoc = await PDFLib.PDFDocument.create();
+
+                // Copy pages in the new order
+                for (const originalIndex of pageOrder) {
+                    const [copiedPage] = await newPdfDoc.copyPages(pdfLibDoc, [originalIndex]);
+                    newPdfDoc.addPage(copiedPage);
+                }
+
+                // Save the new document
+                const newPdfBytes = await newPdfDoc.save();
+                
+                // Trigger download
+                const blob = new Blob([newPdfBytes], { type: 'application/pdf' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = originalFileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+
+            } catch (error) {
+                console.error(error);
+                alert('Error saving PDF.');
+            } finally {
+                loading.style.display = 'none';
+                saveBtn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
